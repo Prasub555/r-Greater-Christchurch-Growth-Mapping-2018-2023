@@ -1,0 +1,14 @@
+.Rproj.user/
+.Rhistory
+.RData
+*.Rproj
+*_cache/
+data/raw/
+data/processed/
+*.xlsx
+*.csv
+*.rds
+*.shp
+*.dbf
+*.shx
+*.prj

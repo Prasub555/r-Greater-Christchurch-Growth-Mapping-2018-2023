@@ -1,0 +1,356 @@
+---
+title: "Greater Christchurch: Population and Dwelling Growth (2018–2023)"
+author: "Pramod Subedi"
+date: "2026-12-05"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+  github_document: default
+---
+###### *1.Downloading & loading required libraries*
+
+```{r}
+library(tidyverse)
+library(readxl)
+library(sf)
+library(ggrepel)
+library(cowplot)
+library(here)
+library(scales)
+library(knitr)
+```
+###### *2. Data Ingestion & Path Configuration*
+            Path default to 'data/raw/' inside the project repository or 
+            can be overridden locally via enviromnent variables.
+            
+```{r ingest-data}
+census_xlsx_path <-Sys.getenv("CENSUS_XLSX_PATH",
+                              unset = here("data", "raw","census-data.xlsx")
+                              )
+talb_csv_path<-Sys.getenv("TALB@)@^_PATH",
+                          unset= here("data", "raw", "Boundaries.csv"))
+```
+###### *3. Read Table 2 ( usually resident population : 2013,2018,2023)*
+
+```{r}
+raw_pop <- read_excel(census_xlsx_path, sheet = "Table 2", skip = 6) |>
+  transmute(
+    area     = str_squish(as.character(pick(1)[[1]])),
+    pop_2013 = parse_number(as.character(pick(2)[[1]])),
+    pop_2018 = parse_number(as.character(pick(3)[[1]])),
+    pop_2023 = parse_number(as.character(pick(4)[[1]]))
+  ) |>
+  filter(
+    str_to_lower(area) %in% c(
+      "christchurch city",
+      "selwyn district",
+      "waimakariri district"
+    )
+  )
+head(raw_pop, 5)
+```
+
+
+###### *4 .Read Table 17 ( Total Dwelling :2018,2023)*
+
+```{r}
+raw_dwell <- read_excel(census_xlsx_path, sheet = "Table 17", skip = 6) |>
+  transmute(
+    area       = str_squish(as.character(pick(1)[[1]])),
+    dwell_2018 = parse_number(as.character(pick(2)[[1]])),
+    dwell_2023 = parse_number(as.character(pick(3)[[1]]))
+  ) |>
+  filter(
+    str_to_lower(area) %in% c(
+      "christchurch city",
+      "selwyn district",
+      "waimakariri district"
+    )
+  )
+head(raw_dwell,5)
+```
+
+###### *5. Read TALB2026 spatial boundaries (WKT in NZTM2000 / EPSG:2193)*
+          
+```{r}
+local_A <- read_csv(talb_csv_path, show_col_types = FALSE)
+head(local_A,5)
+```
+
+###### *6. Data Cleaning, Growth Metrics & Quality Assurance*
+
+        Join the population and dwelling tables, compute growth rates and average occupancy ratios.
+        and run automated quality assurance checks before saving the processed dataset.
+```{r clean-and-qa}
+greater_chch <- raw_pop |>
+  mutate(area_match = str_to_lower(area)) |>
+  left_join(
+    raw_dwell |>
+      mutate(area_match = str_to_lower(area)) |>
+      select(-area),
+    by = "area_match"
+  ) |>
+  mutate(
+    pop_growth_13_18_pct   = round((pop_2018 - pop_2013) / pop_2013 * 100, 2),
+    pop_growth_18_23_pct   = round((pop_2023 - pop_2018) / pop_2018 * 100, 2),
+    pop_growth_13_23_pct   = round((pop_2023 - pop_2013) / pop_2013 * 100, 2),
+    dwell_growth_18_23_pct = round((dwell_2023 - dwell_2018) / dwell_2018 * 100, 2),
+    persons_per_dwell_2018 = round(pop_2018 / dwell_2018, 2),
+    persons_per_dwell_2023 = round(pop_2023 / dwell_2023, 2),
+    occupancy_change       = round(persons_per_dwell_2023 - persons_per_dwell_2018, 2)
+  )
+```
+
+###### *7. Run Automated QA Checks before saving the processed dataset.*
+
+```{r}
+qa_summary <- greater_chch |>
+  summarise(
+    n_areas       = n(),
+    missing_vals  = sum(is.na(across(everything()))),
+    any_negatives = any(if_any(where(is.numeric), ~ .x < 0))
+  )
+
+stopifnot(
+  qa_summary$n_areas == 3,
+  qa_summary$missing_vals == 0
+)
+head(qa_summary,5)
+```
+
+###### *8. Save the processed datasets*
+
+```{r}
+dir.create(here("data", "processed"), recursive = TRUE, showWarnings = FALSE)
+dir.create(here("data", "processed"), recursive = TRUE, showWarnings = FALSE)
+write_rds(greater_chch, here("data", "processed", "greater_chch_census_summary.rds"))
+
+greater_chch |>
+  select(
+    Area = area,
+    `Pop 2013` = pop_2013,
+    `Pop 2018` = pop_2018,
+    `Pop 2023` = pop_2023,
+    `Dwell 2018` = dwell_2018,
+    `Dwell 2023` = dwell_2023,
+    `Pop Growth 18–23 (%)` = pop_growth_18_23_pct,
+    `Dwell Growth 18–23 (%)` = dwell_growth_18_23_pct,
+    `Persons/Dwell 2018` = persons_per_dwell_2018,
+    `Persons/Dwell 2023` = persons_per_dwell_2023
+  ) |>
+  kable(format.args = list(big.mark = ","))
+```
+
+###### *9. Population vs. Dwelling Growth Comparison (2018–2023)*
+
+```{r growth-bar-chart, fig.width=8.5, fig.height=4.5}
+growth_long <- greater_chch |>
+  select(area, pop_growth_18_23_pct, dwell_growth_18_23_pct) |>
+  pivot_longer(
+    cols = -area,
+    names_to = "metric",
+    values_to = "growth_pct"
+  ) |>
+  mutate(
+    area = fct_reorder(area, growth_pct, .fun = max),
+    metric = recode(
+      metric,
+      pop_growth_18_23_pct = "Population Growth (2018–2023)",
+      dwell_growth_18_23_pct = "Dwelling Growth (2018–2023)"
+    )
+  )
+
+ggplot(growth_long, aes(x = growth_pct, y = area, fill = metric)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+  geom_text(
+    aes(label = paste0(growth_pct, "%")),
+    position = position_dodge(width = 0.7),
+    hjust = -0.15,
+    size = 3.5
+  ) +
+  scale_fill_manual(values = c("#0F4C81", "#2A9D8F")) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.16))) +
+  labs(
+    title = "Population and Dwelling Growth in Greater Christchurch (2018–2023)",
+    subtitle = "Territorial Authority comparison using Stats NZ Census data",
+    x = "Percentage Growth (2018–2023)",
+    y = NULL,
+    fill = NULL,
+    caption = "Source: Stats NZ Census (2018 and 2023)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "top",
+    panel.grid.minor = element_blank()
+  )
+
+```
+
+###### *10. Spatial Context & Greater Christchurch Choropleth Map*
+        Convert the `Boundaries` Well-Known Text (`WKT`) polygons into `sf` objects in **NZTM2000 (`EPSG:2193`)**, 
+        join the processed Census growth metrics, and build a two-panel layout showing Aotearoa New Zealand context alongside 
+        Greater Christchurch detail.
+
+```{r spatial-map, fig.width=11, fig.height=6.2}
+nz_sf <- local_A |>
+  st_as_sf(wkt = "WKT", crs = 2193) |>
+  mutate(
+    area_clean = str_squish(TALB2026_V1_00_NAME),
+    area_match = str_to_lower(area_clean)
+  )
+
+map_df <- nz_sf |>
+  filter(
+    area_match %in% c(
+      "christchurch city",
+      "selwyn district",
+      "waimakariri district"
+    )
+  ) |>
+  left_join(
+    greater_chch |> select(-area),
+    by = "area_match"
+  ) |>
+  mutate(
+    label_txt = paste0(
+      area_clean, "\n",
+      "Pop (18–23): +", round(pop_growth_18_23_pct, 2), "%\n",
+      "Dwell (18–23): +", round(dwell_growth_18_23_pct, 2), "%"
+    )
+  )
+
+chch_bbox <- st_bbox(map_df)
+chch_box_sf <- st_as_sfc(chch_bbox)
+
+pts <- suppressWarnings(st_point_on_surface(map_df))
+coords <- st_coordinates(pts)
+
+label_df <- pts |>
+  st_drop_geometry() |>
+  mutate(
+    x = coords[, 1],
+    y = coords[, 2],
+    nudge_x = case_when(
+      area_match == "waimakariri district" ~  95000,
+      area_match == "christchurch city"    ~ 115000,
+      area_match == "selwyn district"      ~ -105000,
+      TRUE ~ 0
+    ),
+    nudge_y = case_when(
+      area_match == "waimakariri district" ~  50000,
+      area_match == "christchurch city"    ~ -50000,
+      area_match == "selwyn district"      ~ -30000,
+      TRUE ~ 0
+    )
+  )
+
+fill_scale <- scale_fill_viridis_c(
+  option = "mako",
+  direction = -1,
+  name = "Pop. Growth\n(2018–2023, %)"
+)
+
+p_nz <- ggplot() +
+  geom_sf(data = nz_sf, fill = "grey92", colour = "grey75", linewidth = 0.25) +
+  geom_sf(data = map_df, aes(fill = pop_growth_18_23_pct), colour = "white", linewidth = 0.5) +
+  geom_sf(data = chch_box_sf, fill = NA, colour = "#0F172A", linewidth = 0.7, linetype = "dashed") +
+  fill_scale +
+  coord_sf(datum = NA) +
+  labs(title = "Aotearoa New Zealand Context") +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.grid = element_blank(),
+    axis.title = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(face = "bold", size = 11)
+  )
+
+p_zoom <- ggplot() +
+  geom_sf(data = map_df, aes(fill = pop_growth_18_23_pct), colour = "white", linewidth = 0.8) +
+  geom_label_repel(
+    data = label_df,
+    aes(x = x, y = y, label = label_txt),
+    nudge_x = label_df$nudge_x,
+    nudge_y = label_df$nudge_y,
+    size = 3,
+    lineheight = 1.15,
+    fill = "white",
+    colour = "#1A202C",
+    linewidth = 0.25,
+    segment.colour = "#334155",
+    segment.size = 0.5,
+    min.segment.length = 0,
+    box.padding = 0.4,
+    point.padding = 0.3,
+    seed = 42
+  ) +
+  fill_scale +
+  coord_sf(
+    xlim = c(chch_bbox["xmin"] - 140000, chch_bbox["xmax"] + 150000),
+    ylim = c(chch_bbox["ymin"] - 60000,  chch_bbox["ymax"] + 70000),
+    datum = NA
+  ) +
+  labs(title = "Greater Christchurch Detail") +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.grid = element_blank(),
+    axis.title = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(face = "bold", size = 11)
+  )
+
+header <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Greater Christchurch Population & Dwelling Growth (2018–2023)",
+    x = 0.02, hjust = 0, fontface = "bold", size = 14
+  ) +
+  cowplot::draw_label(
+    "Highlighted within Aotearoa New Zealand (left) with district growth callouts (right)",
+    x = 0.02, y = 0.18, hjust = 0, size = 10.5, colour = "grey30"
+  )
+
+footer <- cowplot::ggdraw() +
+  cowplot::draw_label(
+    "Source: Stats NZ Census (2018, 2023) & Territorial Authority / Local Board 2026 (EPSG:2193)",
+    x = 0.02, hjust = 0, size = 9, colour = "grey35"
+  )
+
+row_plots <- cowplot::plot_grid(
+  p_nz,
+  p_zoom,
+  nrow = 1,
+  rel_widths = c(1, 1.55)
+)
+
+p_combined <- cowplot::plot_grid(
+  header,
+  row_plots,
+  footer,
+  ncol = 1,
+  rel_heights = c(0.13, 1, 0.06)
+)
+
+dir.create(here("figs"), showWarnings = FALSE)
+ggsave(
+  filename = here("figs", "greater_chch_map.png"),
+  plot = p_combined,
+  width = 11,
+  height = 6.2,
+  dpi = 300,
+  bg = "white"
+)
+
+print(p_combined)
+```
+
+
+###### *11. Key Analytical & Methodological Takeaways*
+
+* **Peri-urban expansion led the region:** Between 2018 and 2023, **Selwyn District** grew fastest in both population (**+29.0%**, from 60,561 to 78,144) and dwellings (**+29.4%**, from 23,403 to 30,279), followed by **Waimakariri District** (**+11.3%** population; **+15.4%** dwellings).
+* **Urban core scale:** **Christchurch City** remained the population anchor (**391,383** residents and **166,749** dwellings in 2023), with dwelling growth (**+8.07%**) outpacing population growth (**+6.06%**).
+* **Household occupancy shift:** Across all three districts, dwelling additions outpaced population growth between 2018 and 2023, slightly reducing average persons per dwelling (e.g., from **2.50 to 2.41** in Waimakariri and **2.39 to 2.35** in Christchurch City).
+* **Methodological note:** The 2023 Census used a combined census model integrating field responses with administrative enumeration and statistical imputation to improve coverage—an important consideration when comparing trends across Census cycles.
+
+
